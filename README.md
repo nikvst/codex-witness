@@ -2,6 +2,8 @@
 
 A second model watches one active Codex chat. When the agent drifts from the user's request, the witness sends it a short suggestion tagged `[codex-witness]`. If the work is on track, it stays silent in the main chat.
 
+Hardware, serving settings and measured throughput for the local model are in the [Inkling 2 Mini deployment notes](docs/inkling-basalt.md).
+
 ## Install
 
 Requires uv, Python 3.11 or later and a running Codex App Server with a local Unix socket. Tested on macOS with Codex CLI 0.172.0.
