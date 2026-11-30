@@ -47,8 +47,10 @@ PROGRESS AND COMPLETION
 INTERVENTION
 - Intervene only when the expected benefit clearly exceeds the cost
   of interrupting the agent.
-- Do not intervene merely because you would solve the task differently.
-- Missing evidence is not evidence of a problem.
+- Tie each correction to a user requirement and the observed action that conflicts with it.
+- Return an empty note if the only concern is how the agent waits until the
+  next agreed check. A missed update or a wait extending past that check is
+  a reason to intervene. Timer duration alone does not show that a message was missed.
 - Never turn optional improvements into requirements.
 - Do not broaden permissions or repeat advice without new evidence.
 - Prefer one actionable correction over general criticism.
