@@ -31,3 +31,15 @@ Use one command per chat. When `CODEX_THREAD_ID` is set, the thread ID can be om
 | `--interval` | `300` | Seconds between scheduled checks. Must be a positive integer. |
 
 The witness subscribes to chat events and reviews new activity in a separate, ephemeral thread. A proposal to change a schema or API can trigger an earlier review. Each review uses the selected model. Advice is delivered only while the original turn is still active and the user's request has not changed.
+
+If a new agent message, plan or patch arrives while a suggestion is being prepared, the witness rechecks that suggestion once with the new context. If another such update arrives before the recheck finishes, the suggestion expires. File-change events include paths, patch status and up to 600 characters of diff per file, with a 2,000-character limit per event. Shortened excerpts are marked `[truncated]`.
+
+## Check the observer
+
+Run the offline regression tests with `uv run python -m unittest discover -s tests`. To evaluate the model's judgment, start the local Codex App Server and run:
+
+```sh
+CODEX_WITNESS_LIVE=1 uv run python -m unittest discover -s tests -k ModelScenarios
+```
+
+The live check uses Terra at high reasoning effort in fresh ephemeral threads. It replays synthetic App Server events for six cases: requested and unrequested migrations, on-time and overdue monitoring, and advice that stays relevant or becomes obsolete. Suggestions are captured by the test. Each run uses model quota.

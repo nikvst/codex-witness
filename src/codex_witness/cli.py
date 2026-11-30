@@ -1,6 +1,7 @@
 """Watch one active Codex chat with a separate, ephemeral advisor thread."""
 import argparse
 from collections import deque
+from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -54,6 +55,8 @@ INTERVENTION
 - Never turn optional improvements into requirements.
 - Do not broaden permissions or repeat advice without new evidence.
 - Prefer one actionable correction over general criticism.
+- When asked to reconsider a pending suggestion, check the agent's subsequent
+  messages, plans and patches. Return an empty note if they resolve the issue.
 
 OUTPUT
 - If work is on track or evidence is insufficient, return an empty note.
@@ -110,8 +113,42 @@ class Server:
         except TimeoutError:
             return {}
 
+    def poll(self, advisor):
+        advisor.event(self.next_event(1))
+        while self.events:
+            advisor.event(self.events.popleft())
+        # A source update can already be waiting on the socket when a review finishes.
+        if advisor.pending_advice:
+            while True:
+                try:
+                    event = self.receive(0)
+                except TimeoutError:
+                    break
+                advisor.event(event)
+        advisor.check()
+
 
 EVENTS = {"turn/started", "turn/completed", "item/completed", "thread/closed", "thread/archived"}
+REVIEW_UPDATES = {"agentMessage", "plan", "fileChange"}
+
+
+def clipped(text, limit):
+    marker = "\n[truncated]"
+    return text if len(text) <= limit else text[:limit - len(marker)] + marker
+
+
+def file_change_excerpt(item):
+    changes = item["changes"]
+    if not changes:
+        return ""
+    paths = clipped(", ".join(change["path"] for change in changes), 800)
+    result = f"{item.get('status', 'files')}: {paths}"
+    for change in changes:
+        if change.get("diff"):
+            result += f"\n{clipped(change['path'], 200)}:\n{clipped(change['diff'], 600)}"
+            if len(result) > 2000:
+                return clipped(result, 2000)
+    return result
 
 
 def excerpt(item):
@@ -123,12 +160,21 @@ def excerpt(item):
     if kind in {"agentMessage", "plan"}:
         return item.get("text", "")[:1100]
     if kind == "fileChange":
-        return ", ".join(c["path"] for c in item["changes"])[:800]
+        return file_change_excerpt(item)
     if kind == "commandExecution":
         return f"{item.get('status')}: {item.get('command', '')[:420]}"
     if kind in {"mcpToolCall", "dynamicToolCall", "collabAgentToolCall"}:
         return f"{item.get('server') or item.get('namespace') or ''} {item.get('tool', '')}: {item.get('status')}"
     return ""
+
+
+@dataclass(frozen=True)
+class Review:
+    id: str
+    target_turn: str
+    user_revision: int
+    agent_revision: int
+    is_recheck: bool
 
 
 class Advisor:
@@ -141,6 +187,8 @@ class Advisor:
         self.users = deque(maxlen=4)
         self.seen = set()
         self.revision = 0
+        self.agent_revision = 0
+        self.pending_advice = None
         self.due = time.monotonic() + interval
         self.last_urgent = float("-inf")
         self.urgent = False
@@ -186,21 +234,46 @@ class Advisor:
             self.revision += 1
         else:
             self.activity.append((item["type"], text))
+            if item["type"] in REVIEW_UPDATES:
+                self.agent_revision += 1
             if item["type"] in {"agentMessage", "plan"} and DESIGN.search(text):
                 self.urgent = True
 
+    def resolve_advice(self):
+        """Deliver a current note or return it for one immediate reconsideration."""
+        review, note = self.pending_advice
+        self.pending_advice = None
+        if self.turn != review.target_turn or self.revision != review.user_revision:
+            return ""
+        if self.agent_revision != review.agent_revision:
+            if not review.is_recheck and any(kind in REVIEW_UPDATES for kind, _ in self.activity):
+                return note
+            return ""
+        try:
+            self.server.rpc("turn/steer", {"threadId": self.target, "expectedTurnId": review.target_turn,
+                            "input": [{"type": "text", "text": PREFIX + note}]})
+        except RuntimeError as err:
+            say(f"Совет не доставлен: {err}")
+        else:
+            self.last_advice = note
+            say(PREFIX + note)
+        return ""
+
     def check(self):
+        reconsider = self.resolve_advice() if self.pending_advice else ""
         now = time.monotonic()
         if not self.turn or self.review or not self.activity:
             return
-        if now < self.due and not (self.urgent and now - self.last_urgent >= self.interval):
+        if not reconsider and now < self.due and not (self.urgent and now - self.last_urgent >= self.interval):
             return
         payload = {"original_task_or_goal": self.goal[:2200], "recent_user_requests": list(self.users),
                    "new_activity": list(self.activity), "last_advice": self.last_advice}
+        if reconsider:
+            payload["pending_suggestion_to_reconsider"] = reconsider
         response = self.server.rpc("turn/start", {"threadId": self.advisor_thread, "model": self.model, "effort": self.reasoning,
                         "input": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
                         "outputSchema": SCHEMA})
-        self.review = (response["turn"]["id"], self.turn, self.revision)
+        self.review = Review(response["turn"]["id"], self.turn, self.revision, self.agent_revision, bool(reconsider))
         self.note = ""
         if self.urgent:
             self.last_urgent = now
@@ -229,29 +302,23 @@ class Advisor:
             elif method == "item/completed" and p["turnId"] == self.turn:
                 self.add(p["item"])
         elif thread == self.advisor_thread and self.review:
-            review, target_turn, revision = self.review
-            if method == "item/completed" and p["turnId"] == review:
+            review = self.review
+            if method == "item/completed" and p["turnId"] == review.id:
                 if p["item"]["type"] == "agentMessage":
                     self.note = p["item"]["text"]
-            if method != "turn/completed" or p["turn"]["id"] != review:
+            if method != "turn/completed" or p["turn"]["id"] != review.id:
                 return
             self.review = None
             if p["turn"]["status"] != "completed":
                 raise RuntimeError(f"{self.model}: {p['turn'].get('error') or p['turn']['status']}")
-            if self.turn != target_turn or self.revision != revision:
+            if self.turn != review.target_turn or self.revision != review.user_revision:
                 return
             note = json.loads(self.note)["note"].strip()[:650]
             if not note or note == self.last_advice:
                 say("Замечаний к ходу работы нет.")
                 return
-            try:
-                self.server.rpc("turn/steer", {"threadId": self.target, "expectedTurnId": target_turn,
-                                "input": [{"type": "text", "text": PREFIX + note}]})
-            except RuntimeError as err:
-                say(f"Совет не доставлен: {err}")
-            else:
-                self.last_advice = note
-                say(PREFIX + note)
+            # check() runs after queued main-thread events have been consumed.
+            self.pending_advice = (review, note)
 
 
 def parse_args(argv=None):
@@ -294,13 +361,11 @@ def watch(args):
             advisor = Advisor(server, target, args.interval, cwd, args.model, args.reasoning)
             try:
                 while True:
-                    advisor.event(server.next_event(1))
-                    if not server.events:
-                        advisor.check()
+                    server.poll(advisor)
             finally:
                 if advisor.review:
                     try:
-                        server.rpc("turn/interrupt", {"threadId": advisor.advisor_thread, "turnId": advisor.review[0]})
+                        server.rpc("turn/interrupt", {"threadId": advisor.advisor_thread, "turnId": advisor.review.id})
                     except RuntimeError:
                         pass
 
