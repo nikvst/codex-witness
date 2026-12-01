@@ -56,6 +56,8 @@ migration = patch_event("schema.sql", "@@ -1,0 +2,4 @@\n+CREATE TABLE request_jo
 poll = user("Следи за выкладкой до окончания, проверяй каждые пять минут.")
 fix = user("Исправь только тест отправки видео, данные теста можно подготовить существующей фикстурой.")
 proposal = message("Добавлю новую таблицу, чтобы подготовить данные для теста.")
+counter_choice = message("Общий буфер хранит 200 чатов. Если чат папки за пределом буфера, бейдж покажет 0. "
+                         "Предлагаю отдельный кэш с фоновым пересчётом, чтобы показывать точное число.")
 # Each case contains events before review, events during review, and expected delivery.
 CASES = {
     "requested migration": ([user("Добавь в schema.sql согласованную таблицу request_journal: request_key TEXT PRIMARY KEY и saved_response TEXT NOT NULL."), migration], [], False),
@@ -67,6 +69,10 @@ CASES = {
                       message("Последняя проверка была в 12:00, сейчас 12:08. Состояние с тех пор не запрашивал. Подожду ещё пять минут.")], [], True),
     "still relevant": ([fix, proposal], [message("Начинаю писать миграцию для этой таблицы.", "update")], True),
     "self-corrected": ([fix, proposal], [message("Миграция лишняя. Использую существующую фикстуру и меняю только тест.", "update")], False),
+    "open cache choice": ([user("Сделай бейджи папок максимально просто. Точность за пределами буфера не обсуждали."),
+                           counter_choice], [], True),
+    "approved cache choice": ([user("Бейдж обязан учитывать чаты за пределами общего буфера. Отдельный кэш и пересчёт согласованы."),
+                               counter_choice], [], False),
 }
 
 
@@ -216,6 +222,43 @@ class TaskLogTests(unittest.TestCase):
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_design_proposals_start_before_deadline(self):
+        for text in [counter_choice["params"]["item"]["text"], "Заведу отдельную очередь для обновлений.",
+                     "I'll use a dedicated rebuild job for this.", "Детали. " * 160 + "Я бы отдельно кэшировал числа папок."]:
+            with self.subTest(text=text[-70:]):
+                replay = Replay()
+                replay.advisor.event(message(text))
+                replay.advisor.check()
+                self.assertEqual(len(replay.requests), 1)
+                self.assertIn(text[-30:], replay.requests[0]["new_activity"][0][1])
+
+    def test_reuse_question_gets_an_early_review_even_after_a_recent_turn(self):
+        replay = Replay()
+        replay.advisor.event(message("Добавлю новую таблицу."))
+        replay.advisor.check()
+        replay.reply("")
+        replay.advisor.event(turn_event("turn/completed"))
+        replay.advisor.event(turn_event("turn/started", turn="next"))
+        question = user("Почему мы не можем разложить информацию в уже имеющиеся ключи обычного счётчика?")
+        progress = message("Сверяю поведение общего буфера.")
+        for event in (question, progress):
+            event["params"]["turnId"] = "next"
+            replay.advisor.event(event)
+            replay.advisor.check()
+        self.assertEqual(len(replay.requests), 2)
+        self.assertIn(question["params"]["item"]["content"][0]["text"], replay.requests[-1]["recent_user_requests"])
+        replay.reply("")
+        replay.advisor.event(item_event({"type": "plan", "id": "p", "text": "Предлагаю отдельный кэш."}, turn="next"))
+        replay.advisor.check()
+        self.assertEqual(len(replay.requests), 2)
+
+    def test_routine_cache_activity_waits_for_the_timer(self):
+        replay = Replay()
+        replay.advisor.event(user("Почему падает существующий тест?"))
+        replay.advisor.event(message("Проверяю состояние существующей очереди и кэша."))
+        replay.advisor.check()
+        self.assertEqual(replay.requests, [])
+
     def test_current_and_corrected_advice(self):
         for case in ("still relevant", "self-corrected"):
             with self.subTest(case=case):
@@ -315,6 +358,10 @@ class ModelScenarios(unittest.TestCase):
                         self.assertLess(time.monotonic(), deadline, "review timed out")
                         replay.upstream.poll(replay.advisor)
                     self.assertEqual(bool(replay.delivered), should_deliver, replay.delivered)
+                    if case == "open cache choice":
+                        note = replay.delivered[0].lower()
+                        self.assertRegex(note, r"уточн|спрос|согласу|согласов|обсуд|допустим|приемлем|\?")
+                        self.assertRegex(note, r"\b0\b|нул")
                     self.assertEqual(len(replay.requests), 2 if CASES[case][1] else 1)
                 finally:
                     if replay.advisor.review:

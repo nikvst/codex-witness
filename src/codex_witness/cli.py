@@ -33,6 +33,14 @@ ENGINEERING JUDGMENT
   and disproportionate investigation or testing.
 - Complexity is justified by actual requirements and concrete risks,
   not hypothetical future needs.
+- When a separate cache, queue or rebuild is proposed and an existing path
+  could serve the task, identify the concrete user-visible difference. If the
+  two options produce different results and the user has not chosen, the note
+  must tell the agent to ask the user which outcome is acceptable. State the
+  concrete difference using the evidence. Never choose either outcome on
+  the user's behalf. Silence about a guarantee does not waive it. Stay silent
+  on this issue if the user already decided, a requirement settles it, or the
+  agent is already evaluating or asking that question.
 - Do not treat requested migrations, architectural changes, or thorough
   verification as inherently excessive.
 - Distinguish material risks from theoretical imperfections.
@@ -71,7 +79,17 @@ OUTPUT
 """
 SCHEMA = {"type": "object", "properties": {"task": {"type": "string"}, "note": {"type": "string"}},
           "required": ["task", "note"], "additionalProperties": False}
-DESIGN = re.compile(r"(?:добавлю|добавим|создам|создадим|поменяю|изменю|введу|introduce|add|creat(?:e|ing)|chang(?:e|ing))\b.{0,90}(?:миграци|таблиц|контракт|очеред|схем|migration|table\b|contract|queue\b|schema)", re.I)
+DESIGN = re.compile(
+    r"\b(?:добавлю|добавим|добавить|создам|создадим|создать|поменяю|изменю|введу|заведу|завед[её]м|"
+    r"сделаю|предлагаю|я бы|introduce|add|creat(?:e|ing)|chang(?:e|ing)|propose|"
+    r"(?:build|use) a (?:new|separate|dedicated))\b"
+    r"[^.!?\n]{0,90}?(?:миграци|таблиц|контракт|очеред|схем|к[эе]ш|пересч[её]т|ребилд|"
+    r"migration|table\b|contract|queue\b|schema|cache\b|rebuild\b|recomputation\b)", re.I)
+REUSE_QUESTION = re.compile(
+    r"\b(?:почему|зачем|можно|нельзя|можем ли|why|can we|could we|do we need)\b[^.!?\n]{0,150}?"
+    r"(?:переиспольз|обойтись|ограничиться|(?:в|на|через|использовать)\s+(?:уже )?(?:имеющ|существующ)|"
+    r"reuse|use (?:the |an )?existing|отдельн\w*\s+(?:к[эе]ш|очеред|пересч[её]т|ребилд|rebuild)|"
+    r"(?:separate|dedicated)\s+(?:cache|queue|rebuild))", re.I)
 
 
 MUTED = "2"
@@ -177,7 +195,13 @@ def excerpt(item):
         parts = [c["text"] for c in item["content"] if c["type"] == "text"]
         return "\n".join(s for s in parts if not s.lstrip().startswith(CONTEXT_PREFIXES))[:3200].strip()
     if kind in {"agentMessage", "plan"}:
-        return item.get("text", "")[:1100]
+        text = item.get("text", "")
+        if len(text) > 1100:
+            proposal = DESIGN.search(text)
+            if proposal and proposal.end() > 1100:
+                start = max(0, proposal.start() - 200)
+                return "…" + text[start:start + 1099]
+        return text[:1100]
     if kind == "fileChange":
         return file_change_excerpt(item)
     if kind == "commandExecution":
@@ -229,7 +253,7 @@ class Advisor:
             first_request = ""
             for item in turn["items"]:
                 if active or item["type"] == "userMessage":
-                    request = self.add(item)
+                    request = self.add(item, active=active)
                     if request and not first_request:
                         first_request = request
             if first_request:
@@ -260,7 +284,7 @@ class Advisor:
         elif not self.goal:
             say("Ожидаю поручения пользователя.")
 
-    def add(self, item):
+    def add(self, item, *, active=True):
         text = excerpt(item)
         if not text or item["id"] in self.seen:
             return
@@ -268,6 +292,8 @@ class Advisor:
         if item["type"] == "userMessage":
             self.users.append(text)
             self.revision += 1
+            if active and REUSE_QUESTION.search(text):
+                self.urgent = True
             return text
         self.activity.append((item["type"], text))
         if item["type"] in REVIEW_UPDATES:
@@ -341,6 +367,7 @@ class Advisor:
                 self.activity.clear()
                 self.seen.clear()
                 self.urgent = False
+                self.last_urgent = float("-inf")
                 self.due = time.monotonic() + self.interval
             elif method == "turn/completed" and self.turn == p["turn"]["id"]:
                 self.turn = None
