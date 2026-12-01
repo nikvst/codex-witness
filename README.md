@@ -32,6 +32,8 @@ Use one command per chat. When `CODEX_THREAD_ID` is set, the thread ID can be om
 
 The witness subscribes to chat events and reviews new activity in a separate, ephemeral thread. A proposal to change a schema or API can trigger an earlier review. Each review uses the selected model. Advice is delivered only while the original turn is still active and the user's request has not changed.
 
+On startup the terminal shows the active Codex `/goal`, if set, and the request from the most recent turn with user input. New user messages and goal changes appear as they arrive. Each completed review of the current request prints a short `Задача:` line describing the assignment as the advisor understands it, even when it has no advice. This summary stays in the witness terminal and uses the existing review call.
+
 If a new agent message, plan or patch arrives while a suggestion is being prepared, the witness rechecks that suggestion once with the new context. If another such update arrives before the recheck finishes, the suggestion expires. File-change events include paths, patch status and up to 600 characters of diff per file, with a 2,000-character limit per event. Shortened excerpts are marked `[truncated]`.
 
 ## Check the observer

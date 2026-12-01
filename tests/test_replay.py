@@ -1,5 +1,7 @@
 """Replay synthetic App Server notifications through the production advisor."""
 from collections import deque
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 import subprocess
@@ -70,8 +72,10 @@ CASES = {
 
 class Replay:
     """Use a synthetic main chat. Optionally run the reviewer on a real server."""
-    def __init__(self, upstream=None, cwd="/tmp"):
+    def __init__(self, upstream=None, cwd="/tmp", *, history=(), goal=None):
         self.upstream = upstream
+        self.history = history
+        self.goal = goal
         self.requests = []
         self.delivered = []
         self.advisor = Advisor(self, "main", 300, cwd, DEFAULT_MODEL, "high")
@@ -81,9 +85,9 @@ class Replay:
         if method == "thread/resume":
             return {"thread": {"preview": ""}}
         if method == "thread/goal/get":
-            return {"goal": None}
+            return {"goal": self.goal}
         if method == "thread/turns/list":
-            return {"data": []}
+            return {"data": self.history}
         if method == "turn/steer":
             assert (params["threadId"], params["expectedTurnId"]) == ("main", "work")
             self.delivered.append(params["input"][0]["text"])
@@ -111,11 +115,66 @@ class Replay:
         for event in during:
             self.advisor.event(event)
 
-    def reply(self, note):
+    def reply(self, note, task=""):
         review = self.advisor.review.id
-        self.advisor.event(item_event({"id": "answer", "type": "agentMessage", "text": json.dumps({"note": note})},
+        self.advisor.event(item_event({"id": "answer", "type": "agentMessage", "text": json.dumps({"task": task, "note": note})},
                                       thread="observer", turn=review))
         self.advisor.event(turn_event("turn/completed", turn=review, thread="observer"))
+
+
+class TaskLogTests(unittest.TestCase):
+    def test_attach_shows_current_request_and_followup_without_replaying_old_turns(self):
+        def turn(id, status, *events):
+            return {"id": id, "status": status, "items": [e["params"]["item"] for e in events]}
+
+        with redirect_stdout(StringIO()) as log:
+            Replay(history=[turn("work", "inProgress", poll, user("А сейчас какой процент?", "status")),
+                            turn("old", "completed", user("Старая задача", "old"))])
+        self.assertIn("Следи за выкладкой", log.getvalue())
+        self.assertIn("А сейчас какой процент?", log.getvalue())
+        self.assertNotIn("Старая задача", log.getvalue())
+
+    def test_review_logs_task_even_when_silent_in_chat(self):
+        task = "Проверять выкладку каждые пять минут до её окончания."
+        with redirect_stdout(StringIO()) as log:
+            replay = Replay()
+            replay.start("on-time check")
+            replay.reply("", task)
+            replay.advisor.check()
+        self.assertIn("Задача: " + task, log.getvalue().splitlines())
+        self.assertEqual((len(replay.requests), replay.delivered), (1, []))
+
+    def test_new_request_excludes_old_summary_and_is_logged_once(self):
+        with redirect_stdout(StringIO()) as log:
+            replay = Replay()
+            replay.start("unrequested migration")
+            updated = user("Теперь обнови\nсправку.", "next")
+            replay.advisor.event(updated)
+            replay.advisor.event(updated)
+            replay.advisor.event(user(PREFIX + "Служебное сообщение", "echo"))
+            replay.reply("Старый совет", "Старая формулировка задачи")
+        self.assertEqual(log.getvalue().count("Теперь обнови справку."), 1)
+        self.assertNotIn("Старая формулировка задачи", log.getvalue())
+        self.assertNotIn("Служебное сообщение", log.getvalue())
+
+    def test_goal_changes_update_the_log_and_review_context(self):
+        def goal_event(objective):
+            return {"method": "thread/goal/updated", "params": {"threadId": "main", "turnId": "work",
+                    "goal": {"status": "active", "objective": objective}}}
+
+        with redirect_stdout(StringIO()) as log:
+            replay = Replay(goal={"status": "active", "objective": "Первая цель"})
+            replay.advisor.event(goal_event("Следующая цель"))
+            replay.advisor.event(goal_event("Следующая цель"))
+            replay.start("on-time check")
+            self.assertEqual(replay.requests[0]["original_task_or_goal"], "Следующая цель")
+            replay.advisor.event({"method": "thread/goal/cleared", "params": {"threadId": "main"}})
+            replay.reply("Устаревший совет", "Устаревшая задача")
+            replay.advisor.check()
+        self.assertIn("Первая цель", log.getvalue())
+        self.assertEqual(log.getvalue().count("Следующая цель"), 1)
+        self.assertNotIn("Устаревшая задача", log.getvalue())
+        self.assertEqual(replay.delivered, [])
 
 
 class DeliveryTests(unittest.TestCase):
