@@ -61,8 +61,9 @@ INTERVENTION
 
 OUTPUT
 - In task, state in one short Russian sentence what the user currently wants
-  accomplished. Keep the underlying assignment when the user asks for status,
-  and update it when they redirect the work. Use an empty string if unclear.
+  accomplished. Reuse previous_task verbatim if the assignment is unchanged,
+  including when the user asks for status. Update it when they redirect the
+  work. Use an empty string if unclear.
 - If work is on track or evidence is insufficient, return an empty note.
 - Otherwise return one specific suggestion in Russian, at most two sentences.
 - Write naturally, clearly, and directly. Avoid bureaucratic language,
@@ -211,6 +212,8 @@ class Advisor:
         self.last_urgent = float("-inf")
         self.urgent = False
         self.note = self.last_advice = ""
+        self.last_task = None
+        self.task_revision = None
         page = server.rpc("thread/resume", {"threadId": target, "excludeTurns": True})["thread"]
         self.preview = page.get("preview", "").strip()
         if self.preview.startswith(CONTEXT_PREFIXES):
@@ -301,6 +304,8 @@ class Advisor:
             return
         payload = {"original_task_or_goal": (self.goal or self.preview)[:2200], "recent_user_requests": list(self.users),
                    "new_activity": list(self.activity), "last_advice": self.last_advice}
+        if self.last_task:
+            payload["previous_task"] = self.last_task
         if reconsider:
             payload["pending_suggestion_to_reconsider"] = reconsider
         response = self.server.rpc("turn/start", {"threadId": self.advisor_thread, "model": self.model, "effort": self.reasoning,
@@ -356,7 +361,12 @@ class Advisor:
             if self.turn != review.target_turn or self.revision != review.user_revision:
                 return
             result = json.loads(self.note)
-            log_excerpt("Задача", result["task"].strip() or "пока недостаточно контекста", style=TASK)
+            if not self.last_task or self.task_revision != self.revision:
+                task = " ".join(result["task"].split())
+                if task != self.last_task:
+                    log_excerpt("Задача", task or "пока недостаточно контекста", style=TASK)
+                    self.last_task = task
+                self.task_revision = self.revision
             note = result["note"].strip()[:650]
             if not note or note == self.last_advice:
                 say("Замечаний к ходу работы нет.")

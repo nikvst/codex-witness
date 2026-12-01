@@ -158,6 +158,30 @@ class TaskLogTests(unittest.TestCase):
         self.assertIn("Задача: " + task, log.getvalue().splitlines())
         self.assertEqual((len(replay.requests), replay.delivered), (1, []))
 
+    def test_only_changed_tasks_are_printed_across_reviews(self):
+        task = "Проверять выкладку каждые пять минут."
+        changed = "Подготовить отчёт о ходе выкладки."
+        with redirect_stdout(StringIO()) as log:
+            replay = Replay()
+            replay.start("on-time check")
+            replay.reply("", task)
+            for index, (request, summary) in enumerate([
+                (None, task),
+                (None, "Следить за выкладкой с интервалом пять минут."),
+                ("Какой сейчас процент?", task),
+                ("Теперь подготовь отчёт.", changed),
+                ("Вернись к мониторингу.", task),
+            ]):
+                if request:
+                    replay.advisor.event(user(request, f"user-{index}"))
+                replay.advisor.event(message("Работаю.", f"activity-{index}"))
+                replay.advisor.due = 0
+                replay.advisor.check()
+                replay.reply("", summary)
+        task_lines = [line for line in log.getvalue().splitlines() if line.startswith("Задача: ")]
+        self.assertEqual(task_lines, [f"Задача: {summary}" for summary in (task, changed, task)])
+        self.assertEqual(len(replay.requests), 6)
+
     def test_new_request_excludes_old_summary_and_is_logged_once(self):
         with redirect_stdout(StringIO()) as log:
             replay = Replay()

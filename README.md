@@ -32,7 +32,7 @@ Use one command per chat. When `CODEX_THREAD_ID` is set, the thread ID can be om
 
 The witness subscribes to chat events and reviews new activity in a separate, ephemeral thread. A proposal to change a schema or API can trigger an earlier review. Each review uses the selected model. Advice is delivered only while the original turn is still active and the user's request has not changed.
 
-On startup the terminal shows the active Codex `/goal`, if set, and the request from the most recent turn with user input. New user messages and goal changes appear as they arrive. Each completed review of the current request prints a short `Задача:` line describing the assignment as the advisor understands it, even when it has no advice. This summary stays in the witness terminal and uses the existing review call.
+On startup the terminal shows the active Codex `/goal`, if set, and the request from the most recent turn with user input. New user messages and goal changes appear as they arrive. The first review prints a short `Задача:` line describing the assignment. Later reviews print it again only when the assignment changes or becomes clear. This summary stays in the witness terminal and uses the existing review call.
 
 The terminal highlights user requests in cyan, tasks and goals in green, and advice in yellow. Routine checks are dimmed. Set `NO_COLOR=1` for plain text. Redirected output is always plain text.
 
