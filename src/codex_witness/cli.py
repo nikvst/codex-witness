@@ -73,13 +73,22 @@ SCHEMA = {"type": "object", "properties": {"task": {"type": "string"}, "note": {
 DESIGN = re.compile(r"(?:добавлю|добавим|создам|создадим|поменяю|изменю|введу|introduce|add|creat(?:e|ing)|chang(?:e|ing))\b.{0,90}(?:миграци|таблиц|контракт|очеред|схем|migration|table\b|contract|queue\b|schema)", re.I)
 
 
-def say(text):
-    print(text, flush=True)
+MUTED = "2"
+USER = "36"
+TASK = "1;32"
+ADVICE = "1;33"
+ERROR = "31"
 
 
-def log_excerpt(label, text):
+def say(label, text="", *, style=MUTED):
+    if sys.stdout.isatty() and not os.getenv("NO_COLOR") and os.getenv("TERM") != "dumb":
+        label = f"\x1b[{style}m{label}\x1b[0m"
+    print(label + text, flush=True)
+
+
+def log_excerpt(label, text, *, style=USER):
     line = "".join(c for c in " ".join(text.split()) if c.isprintable())
-    say(f"{label}: {line if len(line) <= 240 else line[:239] + '…'}")
+    say(f"{label}: ", line if len(line) <= 240 else line[:239] + "…", style=style)
 
 
 class Server:
@@ -238,7 +247,7 @@ class Advisor:
         self.advisor_thread = r["thread"]["id"]
         say(f"codex-witness наблюдает за {target} · {model} {reasoning} · {interval} с · Ctrl-C для остановки")
         if self.goal:
-            log_excerpt("Цель /goal", self.goal)
+            log_excerpt("Цель /goal", self.goal, style=TASK)
         if latest_turn_request:
             log_excerpt("Запрос пользователя", latest_turn_request)
             if self.users[-1] != latest_turn_request:
@@ -277,10 +286,10 @@ class Advisor:
             self.server.rpc("turn/steer", {"threadId": self.target, "expectedTurnId": review.target_turn,
                             "input": [{"type": "text", "text": PREFIX + note}]})
         except RuntimeError as err:
-            say(f"Совет не доставлен: {err}")
+            say("Совет не доставлен: ", str(err), style=ERROR)
         else:
             self.last_advice = note
-            say(PREFIX + note)
+            say(PREFIX, note, style=ADVICE)
         return ""
 
     def check(self):
@@ -321,7 +330,7 @@ class Advisor:
                 if self.goal != objective:
                     self.goal = objective
                     self.revision += 1
-                    log_excerpt("Цель /goal", objective or "нет активной цели")
+                    log_excerpt("Цель /goal", objective or "нет активной цели", style=TASK)
             elif method == "turn/started" and self.turn != p["turn"]["id"]:
                 self.turn = p["turn"]["id"]
                 self.activity.clear()
@@ -347,7 +356,7 @@ class Advisor:
             if self.turn != review.target_turn or self.revision != review.user_revision:
                 return
             result = json.loads(self.note)
-            log_excerpt("Задача", result["task"].strip() or "пока недостаточно контекста")
+            log_excerpt("Задача", result["task"].strip() or "пока недостаточно контекста", style=TASK)
             note = result["note"].strip()[:650]
             if not note or note == self.last_advice:
                 say("Замечаний к ходу работы нет.")

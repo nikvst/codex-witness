@@ -34,6 +34,8 @@ The witness subscribes to chat events and reviews new activity in a separate, ep
 
 On startup the terminal shows the active Codex `/goal`, if set, and the request from the most recent turn with user input. New user messages and goal changes appear as they arrive. Each completed review of the current request prints a short `Задача:` line describing the assignment as the advisor understands it, even when it has no advice. This summary stays in the witness terminal and uses the existing review call.
 
+The terminal highlights user requests in cyan, tasks and goals in green, and advice in yellow. Routine checks are dimmed. Set `NO_COLOR=1` for plain text. Redirected output is always plain text.
+
 If a new agent message, plan or patch arrives while a suggestion is being prepared, the witness rechecks that suggestion once with the new context. If another such update arrives before the recheck finishes, the suggestion expires. File-change events include paths, patch status and up to 600 characters of diff per file, with a 2,000-character limit per event. Shortened excerpts are marked `[truncated]`.
 
 ## Check the observer

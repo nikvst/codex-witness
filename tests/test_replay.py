@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from websockets.sync.client import unix_connect
 
@@ -123,6 +123,20 @@ class Replay:
 
 
 class TaskLogTests(unittest.TestCase):
+    def test_terminal_colors_stay_in_the_terminal(self):
+        cases = [(True, "xterm", "", True), (False, "xterm", "", False),
+                 (True, "xterm", "1", False), (True, "dumb", "", False)]
+        for tty, term, no_color, colored in cases:
+            with self.subTest(tty=tty, term=term, no_color=no_color), redirect_stdout(StringIO()) as log:
+                with patch.object(log, "isatty", return_value=tty), patch.dict(os.environ, TERM=term, NO_COLOR=no_color):
+                    replay = Replay()
+                    replay.start("unrequested migration")
+                    replay.reply("Исправь только опечатку.", "Исправить опечатку.")
+                    replay.advisor.check()
+                self.assertIn("Исправить опечатку.", log.getvalue())
+                self.assertEqual("\x1b[" in log.getvalue(), colored)
+                self.assertEqual(replay.delivered, [PREFIX + "Исправь только опечатку."])
+
     def test_attach_shows_current_request_and_followup_without_replaying_old_turns(self):
         def turn(id, status, *events):
             return {"id": id, "status": status, "items": [e["params"]["item"] for e in events]}
