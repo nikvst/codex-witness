@@ -114,12 +114,23 @@ class Server:
 EVENTS = {"turn/started", "turn/completed", "item/completed", "thread/closed", "thread/archived"}
 
 
+def task_excerpt(text, limit):
+    if len(text) <= limit:
+        return text
+    marker = "\n[truncated]\n"
+    available = limit - len(marker)
+    head = available // 2
+    tail = available - head
+    return text[:head] + marker + text[-tail:]
+
+
 def excerpt(item):
     kind = item["type"]
     if kind == "userMessage":
         parts = [c["text"] for c in item["content"] if c["type"] == "text"]
-        return "\n".join(s for s in parts if not s.lstrip().startswith(
-            ("# AGENTS.md instructions", "<environment_context>", "<subagent_notification>", PREFIX, "[Совет Terra] ")))[:3200]
+        request = "\n".join(s for s in parts if not s.lstrip().startswith(
+            ("# AGENTS.md instructions", "<environment_context>", "<subagent_notification>", PREFIX, "[Совет Terra] ")))
+        return task_excerpt(request, 3200)
     if kind in {"agentMessage", "plan"}:
         return item.get("text", "")[:1100]
     if kind == "fileChange":
@@ -195,7 +206,7 @@ class Advisor:
             return
         if now < self.due and not (self.urgent and now - self.last_urgent >= self.interval):
             return
-        payload = {"original_task_or_goal": self.goal[:2200], "recent_user_requests": list(self.users),
+        payload = {"original_task_or_goal": task_excerpt(self.goal, 2200), "recent_user_requests": list(self.users),
                    "new_activity": list(self.activity), "last_advice": self.last_advice}
         response = self.server.rpc("turn/start", {"threadId": self.advisor_thread, "model": self.model, "effort": self.reasoning,
                         "input": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
