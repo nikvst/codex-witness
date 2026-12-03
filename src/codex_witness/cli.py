@@ -1,6 +1,7 @@
 """Watch one active Codex chat with a separate, ephemeral advisor thread."""
 import argparse
 from collections import deque
+from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -16,6 +17,7 @@ from websockets.sync.client import unix_connect
 
 DEFAULT_MODEL = "gpt-6.1-terra"
 PREFIX = "[codex-witness] "
+CONTEXT_PREFIXES = ("# AGENTS.md instructions", "<environment_context>", "<subagent_notification>", PREFIX, "[Совет Terra] ")
 RULES = """You are an independent, read-only advisor to a coding agent.
 Never call tools. Your purpose is to improve execution, not to expand the task.
 
@@ -31,6 +33,14 @@ ENGINEERING JUDGMENT
   and disproportionate investigation or testing.
 - Complexity is justified by actual requirements and concrete risks,
   not hypothetical future needs.
+- When a separate cache, queue or rebuild is proposed and an existing path
+  could serve the task, identify the concrete user-visible difference. If the
+  two options produce different results and the user has not chosen, the note
+  must tell the agent to ask the user which outcome is acceptable. State the
+  concrete difference using the evidence. Never choose either outcome on
+  the user's behalf. Silence about a guarantee does not waive it. Stay silent
+  on this issue if the user already decided, a requirement settles it, or the
+  agent is already evaluating or asking that question.
 - Do not treat requested migrations, architectural changes, or thorough
   verification as inherently excessive.
 - Distinguish material risks from theoretical imperfections.
@@ -54,20 +64,50 @@ INTERVENTION
 - Never turn optional improvements into requirements.
 - Do not broaden permissions or repeat advice without new evidence.
 - Prefer one actionable correction over general criticism.
+- When asked to reconsider a pending suggestion, check the agent's subsequent
+  messages, plans and patches. Return an empty note if they resolve the issue.
 
 OUTPUT
+- In task, state in one short Russian sentence what the user currently wants
+  accomplished. Reuse previous_task verbatim if the assignment is unchanged,
+  including when the user asks for status. Update it when they redirect the
+  work. Use an empty string if unclear.
 - If work is on track or evidence is insufficient, return an empty note.
 - Otherwise return one specific suggestion in Russian, at most two sentences.
 - Write naturally, clearly, and directly. Avoid bureaucratic language,
   invented terminology, and unnecessary English jargon.
 """
-SCHEMA = {"type": "object", "properties": {"note": {"type": "string"}},
-          "required": ["note"], "additionalProperties": False}
-DESIGN = re.compile(r"(?:добавлю|добавим|создам|создадим|поменяю|изменю|введу|introduce|add|creat(?:e|ing)|chang(?:e|ing))\b.{0,90}(?:миграци|таблиц|контракт|очеред|схем|migration|table\b|contract|queue\b|schema)", re.I)
+SCHEMA = {"type": "object", "properties": {"task": {"type": "string"}, "note": {"type": "string"}},
+          "required": ["task", "note"], "additionalProperties": False}
+DESIGN = re.compile(
+    r"\b(?:добавлю|добавим|добавить|создам|создадим|создать|поменяю|изменю|введу|заведу|завед[её]м|"
+    r"сделаю|предлагаю|я бы|introduce|add|creat(?:e|ing)|chang(?:e|ing)|propose|"
+    r"(?:build|use) a (?:new|separate|dedicated))\b"
+    r"[^.!?\n]{0,90}?(?:миграци|таблиц|контракт|очеред|схем|к[эе]ш|пересч[её]т|ребилд|"
+    r"migration|table\b|contract|queue\b|schema|cache\b|rebuild\b|recomputation\b)", re.I)
+REUSE_QUESTION = re.compile(
+    r"\b(?:почему|зачем|можно|нельзя|можем ли|why|can we|could we|do we need)\b[^.!?\n]{0,150}?"
+    r"(?:переиспольз|обойтись|ограничиться|(?:в|на|через|использовать)\s+(?:уже )?(?:имеющ|существующ)|"
+    r"reuse|use (?:the |an )?existing|отдельн\w*\s+(?:к[эе]ш|очеред|пересч[её]т|ребилд|rebuild)|"
+    r"(?:separate|dedicated)\s+(?:cache|queue|rebuild))", re.I)
 
 
-def say(text):
-    print(text, flush=True)
+MUTED = "2"
+USER = "36"
+TASK = "1;32"
+ADVICE = "1;33"
+ERROR = "31"
+
+
+def say(label, text="", *, style=MUTED):
+    if sys.stdout.isatty() and not os.getenv("NO_COLOR") and os.getenv("TERM") != "dumb":
+        label = f"\x1b[{style}m{label}\x1b[0m"
+    print(label + text, flush=True)
+
+
+def log_excerpt(label, text, *, style=USER):
+    line = "".join(c for c in " ".join(text.split()) if c.isprintable())
+    say(f"{label}: ", line if len(line) <= 240 else line[:239] + "…", style=style)
 
 
 class Server:
@@ -110,25 +150,74 @@ class Server:
         except TimeoutError:
             return {}
 
+    def poll(self, advisor):
+        advisor.event(self.next_event(1))
+        while self.events:
+            advisor.event(self.events.popleft())
+        # A source update can already be waiting on the socket when a review finishes.
+        if advisor.pending_advice:
+            while True:
+                try:
+                    event = self.receive(0)
+                except TimeoutError:
+                    break
+                advisor.event(event)
+        advisor.check()
 
-EVENTS = {"turn/started", "turn/completed", "item/completed", "thread/closed", "thread/archived"}
+
+GOAL_EVENTS = {"thread/goal/updated", "thread/goal/cleared"}
+EVENTS = {"turn/started", "turn/completed", "item/completed", "thread/closed", "thread/archived"} | GOAL_EVENTS
+REVIEW_UPDATES = {"agentMessage", "plan", "fileChange"}
+
+
+def clipped(text, limit):
+    marker = "\n[truncated]"
+    return text if len(text) <= limit else text[:limit - len(marker)] + marker
+
+
+def file_change_excerpt(item):
+    changes = item["changes"]
+    if not changes:
+        return ""
+    paths = clipped(", ".join(change["path"] for change in changes), 800)
+    result = f"{item.get('status', 'files')}: {paths}"
+    for change in changes:
+        if change.get("diff"):
+            result += f"\n{clipped(change['path'], 200)}:\n{clipped(change['diff'], 600)}"
+            if len(result) > 2000:
+                return clipped(result, 2000)
+    return result
 
 
 def excerpt(item):
     kind = item["type"]
     if kind == "userMessage":
         parts = [c["text"] for c in item["content"] if c["type"] == "text"]
-        return "\n".join(s for s in parts if not s.lstrip().startswith(
-            ("# AGENTS.md instructions", "<environment_context>", "<subagent_notification>", PREFIX, "[Совет Terra] ")))[:3200]
+        return "\n".join(s for s in parts if not s.lstrip().startswith(CONTEXT_PREFIXES))[:3200].strip()
     if kind in {"agentMessage", "plan"}:
-        return item.get("text", "")[:1100]
+        text = item.get("text", "")
+        if len(text) > 1100:
+            proposal = DESIGN.search(text)
+            if proposal and proposal.end() > 1100:
+                start = max(0, proposal.start() - 200)
+                return "…" + text[start:start + 1099]
+        return text[:1100]
     if kind == "fileChange":
-        return ", ".join(c["path"] for c in item["changes"])[:800]
+        return file_change_excerpt(item)
     if kind == "commandExecution":
         return f"{item.get('status')}: {item.get('command', '')[:420]}"
     if kind in {"mcpToolCall", "dynamicToolCall", "collabAgentToolCall"}:
         return f"{item.get('server') or item.get('namespace') or ''} {item.get('tool', '')}: {item.get('status')}"
     return ""
+
+
+@dataclass(frozen=True)
+class Review:
+    id: str
+    target_turn: str
+    user_revision: int
+    agent_revision: int
+    is_recheck: bool
 
 
 class Advisor:
@@ -141,25 +230,34 @@ class Advisor:
         self.users = deque(maxlen=4)
         self.seen = set()
         self.revision = 0
+        self.agent_revision = 0
+        self.pending_advice = None
         self.due = time.monotonic() + interval
         self.last_urgent = float("-inf")
         self.urgent = False
         self.note = self.last_advice = ""
+        self.last_task = None
+        self.task_revision = None
         page = server.rpc("thread/resume", {"threadId": target, "excludeTurns": True})["thread"]
-        self.goal = page.get("preview", "")
-        if self.goal.startswith(("# AGENTS.md", "<environment_context>")):
-            self.goal = ""
+        self.preview = page.get("preview", "").strip()
+        if self.preview.startswith(CONTEXT_PREFIXES):
+            self.preview = ""
         goal = server.rpc("thread/goal/get", {"threadId": target}).get("goal")
-        if goal and goal["status"] == "active":
-            self.goal = goal["objective"]
+        self.goal = goal["objective"] if goal and goal["status"] == "active" else ""
         history = server.rpc("thread/turns/list", {"threadId": target, "limit": 3, "itemsView": "full"})["data"]
+        latest_turn_request = ""
         for turn in reversed(history):
             active = turn["status"] == "inProgress"
             if active:
                 self.turn = turn["id"]
+            first_request = ""
             for item in turn["items"]:
                 if active or item["type"] == "userMessage":
-                    self.add(item)
+                    request = self.add(item, active=active)
+                    if request and not first_request:
+                        first_request = request
+            if first_request:
+                latest_turn_request = first_request
 
         config = server.rpc("config/read", {"cwd": cwd})["config"]
         overrides = {"features.shell_tool": False, "features.plugins": False, "features.apps": False,
@@ -175,8 +273,18 @@ class Advisor:
             raise RuntimeError(f"Expected {model}, got {r['model']}")
         self.advisor_thread = r["thread"]["id"]
         say(f"codex-witness наблюдает за {target} · {model} {reasoning} · {interval} с · Ctrl-C для остановки")
+        if self.goal:
+            log_excerpt("Цель /goal", self.goal, style=TASK)
+        if latest_turn_request:
+            log_excerpt("Запрос пользователя", latest_turn_request)
+            if self.users[-1] != latest_turn_request:
+                log_excerpt("Последнее уточнение", self.users[-1])
+        elif self.preview and not self.goal:
+            log_excerpt("Первый запрос в чате", self.preview)
+        elif not self.goal:
+            say("Ожидаю поручения пользователя.")
 
-    def add(self, item):
+    def add(self, item, *, active=True):
         text = excerpt(item)
         if not text or item["id"] in self.seen:
             return
@@ -184,23 +292,52 @@ class Advisor:
         if item["type"] == "userMessage":
             self.users.append(text)
             self.revision += 1
-        else:
-            self.activity.append((item["type"], text))
-            if item["type"] in {"agentMessage", "plan"} and DESIGN.search(text):
+            if active and REUSE_QUESTION.search(text):
                 self.urgent = True
+            return text
+        self.activity.append((item["type"], text))
+        if item["type"] in REVIEW_UPDATES:
+            self.agent_revision += 1
+        if item["type"] in {"agentMessage", "plan"} and DESIGN.search(text):
+            self.urgent = True
+
+    def resolve_advice(self):
+        """Deliver a current note or return it for one immediate reconsideration."""
+        review, note = self.pending_advice
+        self.pending_advice = None
+        if self.turn != review.target_turn or self.revision != review.user_revision:
+            return ""
+        if self.agent_revision != review.agent_revision:
+            if not review.is_recheck and any(kind in REVIEW_UPDATES for kind, _ in self.activity):
+                return note
+            return ""
+        try:
+            self.server.rpc("turn/steer", {"threadId": self.target, "expectedTurnId": review.target_turn,
+                            "input": [{"type": "text", "text": PREFIX + note}]})
+        except RuntimeError as err:
+            say("Совет не доставлен: ", str(err), style=ERROR)
+        else:
+            self.last_advice = note
+            say(PREFIX, note, style=ADVICE)
+        return ""
 
     def check(self):
+        reconsider = self.resolve_advice() if self.pending_advice else ""
         now = time.monotonic()
         if not self.turn or self.review or not self.activity:
             return
-        if now < self.due and not (self.urgent and now - self.last_urgent >= self.interval):
+        if not reconsider and now < self.due and not (self.urgent and now - self.last_urgent >= self.interval):
             return
-        payload = {"original_task_or_goal": self.goal[:2200], "recent_user_requests": list(self.users),
+        payload = {"original_task_or_goal": (self.goal or self.preview)[:2200], "recent_user_requests": list(self.users),
                    "new_activity": list(self.activity), "last_advice": self.last_advice}
+        if self.last_task:
+            payload["previous_task"] = self.last_task
+        if reconsider:
+            payload["pending_suggestion_to_reconsider"] = reconsider
         response = self.server.rpc("turn/start", {"threadId": self.advisor_thread, "model": self.model, "effort": self.reasoning,
                         "input": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
                         "outputSchema": SCHEMA})
-        self.review = (response["turn"]["id"], self.turn, self.revision)
+        self.review = Review(response["turn"]["id"], self.turn, self.revision, self.agent_revision, bool(reconsider))
         self.note = ""
         if self.urgent:
             self.last_urgent = now
@@ -218,40 +355,51 @@ class Advisor:
         if thread == self.target:
             if method in {"thread/closed", "thread/archived"}:
                 raise EOFError("Чат закрыт.")
-            if method == "turn/started" and self.turn != p["turn"]["id"]:
+            if method in GOAL_EVENTS:
+                goal = p.get("goal")
+                objective = goal["objective"] if goal and goal["status"] == "active" else ""
+                if self.goal != objective:
+                    self.goal = objective
+                    self.revision += 1
+                    log_excerpt("Цель /goal", objective or "нет активной цели", style=TASK)
+            elif method == "turn/started" and self.turn != p["turn"]["id"]:
                 self.turn = p["turn"]["id"]
                 self.activity.clear()
                 self.seen.clear()
                 self.urgent = False
+                self.last_urgent = float("-inf")
                 self.due = time.monotonic() + self.interval
             elif method == "turn/completed" and self.turn == p["turn"]["id"]:
                 self.turn = None
             elif method == "item/completed" and p["turnId"] == self.turn:
-                self.add(p["item"])
+                request = self.add(p["item"])
+                if request:
+                    log_excerpt("Запрос пользователя", request)
         elif thread == self.advisor_thread and self.review:
-            review, target_turn, revision = self.review
-            if method == "item/completed" and p["turnId"] == review:
+            review = self.review
+            if method == "item/completed" and p["turnId"] == review.id:
                 if p["item"]["type"] == "agentMessage":
                     self.note = p["item"]["text"]
-            if method != "turn/completed" or p["turn"]["id"] != review:
+            if method != "turn/completed" or p["turn"]["id"] != review.id:
                 return
             self.review = None
             if p["turn"]["status"] != "completed":
                 raise RuntimeError(f"{self.model}: {p['turn'].get('error') or p['turn']['status']}")
-            if self.turn != target_turn or self.revision != revision:
+            if self.turn != review.target_turn or self.revision != review.user_revision:
                 return
-            note = json.loads(self.note)["note"].strip()[:650]
+            result = json.loads(self.note)
+            if not self.last_task or self.task_revision != self.revision:
+                task = " ".join(result["task"].split())
+                if task != self.last_task:
+                    log_excerpt("Задача", task or "пока недостаточно контекста", style=TASK)
+                    self.last_task = task
+                self.task_revision = self.revision
+            note = result["note"].strip()[:650]
             if not note or note == self.last_advice:
                 say("Замечаний к ходу работы нет.")
                 return
-            try:
-                self.server.rpc("turn/steer", {"threadId": self.target, "expectedTurnId": target_turn,
-                                "input": [{"type": "text", "text": PREFIX + note}]})
-            except RuntimeError as err:
-                say(f"Совет не доставлен: {err}")
-            else:
-                self.last_advice = note
-                say(PREFIX + note)
+            # check() runs after queued main-thread events have been consumed.
+            self.pending_advice = (review, note)
 
 
 def parse_args(argv=None):
@@ -294,13 +442,11 @@ def watch(args):
             advisor = Advisor(server, target, args.interval, cwd, args.model, args.reasoning)
             try:
                 while True:
-                    advisor.event(server.next_event(1))
-                    if not server.events:
-                        advisor.check()
+                    server.poll(advisor)
             finally:
                 if advisor.review:
                     try:
-                        server.rpc("turn/interrupt", {"threadId": advisor.advisor_thread, "turnId": advisor.review[0]})
+                        server.rpc("turn/interrupt", {"threadId": advisor.advisor_thread, "turnId": advisor.review.id})
                     except RuntimeError:
                         pass
 

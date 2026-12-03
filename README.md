@@ -30,4 +30,20 @@ Use one command per chat. When `CODEX_THREAD_ID` is set, the thread ID can be om
 | `--reasoning` | `high` | Reasoning effort for the advisor. Choose a level supported by the selected model. |
 | `--interval` | `300` | Seconds between scheduled checks. Must be a positive integer. |
 
-The witness subscribes to chat events and reviews new activity in a separate, ephemeral thread. A proposal to change a schema or API can trigger an earlier review. Each review uses the selected model. Advice is delivered only while the original turn is still active and the user's request has not changed.
+The witness subscribes to chat events and reviews new activity in a separate, ephemeral thread. A proposal to change a schema or API, add a separate cache or queue, or introduce a rebuild can trigger a review before the interval expires. A question about reusing an existing mechanism can also trigger a review as soon as the agent acts. The advisor checks what a user would lose with the simpler option and whether that trade-off has already been settled. Each review uses the selected model. Advice is delivered only while the original turn is still active and the user's request has not changed.
+
+On startup the terminal shows the active Codex `/goal`, if set, and the request from the most recent turn with user input. New user messages and goal changes appear as they arrive. The first review prints a short `Задача:` line describing the assignment. Later reviews print it again only when the assignment changes or becomes clear. This summary stays in the witness terminal and uses the existing review call.
+
+The terminal highlights user requests in cyan, tasks and goals in green, and advice in yellow. Routine checks are dimmed. Set `NO_COLOR=1` for plain text. Redirected output is always plain text.
+
+If a new agent message, plan or patch arrives while a suggestion is being prepared, the witness rechecks that suggestion once with the new context. If another such update arrives before the recheck finishes, the suggestion expires. File-change events include paths, patch status and up to 600 characters of diff per file, with a 2,000-character limit per event. Shortened excerpts are marked `[truncated]`.
+
+## Check the observer
+
+Run the offline regression tests with `uv run python -m unittest discover -s tests`. To evaluate the model's judgment, start the local Codex App Server and run:
+
+```sh
+CODEX_WITNESS_LIVE=1 uv run python -m unittest discover -s tests -k ModelScenarios
+```
+
+The live check uses Terra at high reasoning effort in fresh ephemeral threads. It replays synthetic App Server events for requested and unrequested migrations, on-time and overdue monitoring, advice that stays relevant or becomes obsolete, and a separate cache with and without an agreed accuracy requirement. Suggestions are captured by the test. Each run uses model quota.
