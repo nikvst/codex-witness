@@ -3,6 +3,7 @@ import argparse
 from collections import deque
 from dataclasses import dataclass
 import fcntl
+from importlib.metadata import version
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from uuid import UUID
 
 from websockets.sync.client import unix_connect
 
+VERSION = version("codex-witness")
 DEFAULT_MODEL = "gpt-6.1-terra"
 PREFIX = "[codex-witness] "
 CONTEXT_PREFIXES = ("# AGENTS.md instructions", "<environment_context>", "<subagent_notification>", PREFIX, "[Совет Terra] ")
@@ -115,7 +117,7 @@ class Server:
         self.ws = ws
         self.seq = 0
         self.events = deque()
-        self.rpc("initialize", {"clientInfo": {"name": "codex-witness", "version": "1"},
+        self.rpc("initialize", {"clientInfo": {"name": "codex-witness", "version": VERSION},
                                 "capabilities": {"experimentalApi": True}})
         self.send({"method": "initialized"})
 
@@ -189,11 +191,22 @@ def file_change_excerpt(item):
     return result
 
 
+def task_excerpt(text, limit):
+    if len(text) <= limit:
+        return text
+    marker = "\n[truncated]\n"
+    available = limit - len(marker)
+    head = available // 2
+    tail = available - head
+    return text[:head] + marker + text[-tail:]
+
+
 def excerpt(item):
     kind = item["type"]
     if kind == "userMessage":
         parts = [c["text"] for c in item["content"] if c["type"] == "text"]
-        return "\n".join(s for s in parts if not s.lstrip().startswith(CONTEXT_PREFIXES))[:3200].strip()
+        request = "\n".join(s for s in parts if not s.lstrip().startswith(CONTEXT_PREFIXES))
+        return task_excerpt(request, 3200) if request.strip() else ""
     if kind in {"agentMessage", "plan"}:
         text = item.get("text", "")
         if len(text) > 1100:
@@ -328,7 +341,7 @@ class Advisor:
             return
         if not reconsider and now < self.due and not (self.urgent and now - self.last_urgent >= self.interval):
             return
-        payload = {"original_task_or_goal": (self.goal or self.preview)[:2200], "recent_user_requests": list(self.users),
+        payload = {"original_task_or_goal": task_excerpt(self.goal or self.preview, 2200), "recent_user_requests": list(self.users),
                    "new_activity": list(self.activity), "last_advice": self.last_advice}
         if self.last_task:
             payload["previous_task"] = self.last_task
@@ -404,6 +417,7 @@ class Advisor:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="codex-witness", description="Наблюдать за одним чатом Codex до Ctrl-C.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}", help="показать версию и выйти")
     parser.add_argument("thread", nargs="?", default=os.getenv("CODEX_THREAD_ID"), help="ID чата из /status")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"модель наблюдателя (по умолчанию {DEFAULT_MODEL}, или terra)")
     parser.add_argument("--reasoning", default="high", help="уровень рассуждения наблюдателя (по умолчанию high)")
