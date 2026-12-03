@@ -1,5 +1,7 @@
 # codex-witness
 
+**Proof of concept.** Witness is intended for experimentation only. Its use in production still needs validation.
+
 A second model watches one active Codex chat. When the agent drifts from the user's request, the witness sends it a short suggestion tagged `[codex-witness]`. If the work is on track, it stays silent in the main chat.
 
 ## Install
@@ -11,6 +13,8 @@ git clone git@github.com:nikvst/codex-witness.git
 cd codex-witness
 uv tool install --editable .
 ```
+
+Run `codex-witness --version` to check the installed version. See the [changelog](CHANGELOG.md) for user-visible changes.
 
 ## Watch a chat
 

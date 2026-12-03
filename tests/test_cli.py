@@ -2,10 +2,11 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.metadata import version
 from unittest.mock import Mock, patch
 
-from codex_witness.cli import Advisor, parse_args
+from codex_witness.cli import Advisor, Server, parse_args
 
 
 class OptionsTest(unittest.TestCase):
@@ -24,6 +25,13 @@ class OptionsTest(unittest.TestCase):
                 self.assertEqual((args.model, args.reasoning, args.interval), expected)
                 self.assertEqual(args.thread, "from-env")
         self.assertEqual(parse_args(["explicit-thread"]).thread, "explicit-thread")
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_version_without_thread(self):
+        with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as exit_status:
+            parse_args(["--version"])
+        self.assertEqual(exit_status.exception.code, 0)
+        self.assertEqual(output.getvalue().strip(), f"codex-witness {version('codex-witness')}")
 
     def test_interval_must_be_positive(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
@@ -50,6 +58,16 @@ class OptionsTest(unittest.TestCase):
         self.assertEqual(method, "turn/start")
         self.assertEqual((params["threadId"], params["model"], params["effort"]),
                          ("witness", "gpt-6.2-sol", "medium"))
+
+
+class ServerTest(unittest.TestCase):
+    def test_initialize_reports_installed_version(self):
+        ws = Mock()
+        ws.recv.return_value = '{"id": 1, "result": {}}'
+        Server(ws)
+        handshake = json.loads(ws.send.call_args_list[0].args[0])
+        self.assertEqual(handshake["method"], "initialize")
+        self.assertEqual(handshake["params"]["clientInfo"]["version"], version("codex-witness"))
 
 
 class TaskContextTest(unittest.TestCase):

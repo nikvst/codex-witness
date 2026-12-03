@@ -2,6 +2,7 @@
 import argparse
 from collections import deque
 import fcntl
+from importlib.metadata import version
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ from uuid import UUID
 
 from websockets.sync.client import unix_connect
 
+VERSION = version("codex-witness")
 DEFAULT_MODEL = "gpt-6.1-terra"
 PREFIX = "[codex-witness] "
 RULES = """You are an independent, read-only advisor to a coding agent.
@@ -75,7 +77,7 @@ class Server:
         self.ws = ws
         self.seq = 0
         self.events = deque()
-        self.rpc("initialize", {"clientInfo": {"name": "codex-witness", "version": "1"},
+        self.rpc("initialize", {"clientInfo": {"name": "codex-witness", "version": VERSION},
                                 "capabilities": {"experimentalApi": True}})
         self.send({"method": "initialized"})
 
@@ -267,6 +269,7 @@ class Advisor:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(prog="codex-witness", description="Наблюдать за одним чатом Codex до Ctrl-C.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}", help="показать версию и выйти")
     parser.add_argument("thread", nargs="?", default=os.getenv("CODEX_THREAD_ID"), help="ID чата из /status")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"модель наблюдателя (по умолчанию {DEFAULT_MODEL}, или terra)")
     parser.add_argument("--reasoning", default="high", help="уровень рассуждения наблюдателя (по умолчанию high)")
